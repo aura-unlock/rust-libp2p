@@ -13,3 +13,10 @@ instead of after it (`IncomingDataChannels` in `src/tokio/connection.rs`): webrt
 data channel it accepts while no handler is registered, so a browser that opened its first
 stream right after its side of the Noise handshake waited on that stream until it timed out
 (aura-unlock/AURA#198). Not proposed upstream yet.
+
+A third change closes a connection whose peer connection is `failed` or `closed`
+(`PeerConnectionState` in `src/tokio/connection.rs`), and shortens ICE's failed timeout from
+25 s to 10 s (`src/tokio/upgrade.rs`). webrtc-rs reports a remote that went away (a closed
+tab, a phone that went off) only through the peer connection's state, which nothing read, so
+the connection stayed open until the idle timeout. Now it ends about 15 s after the last
+packet from the remote (aura-unlock/AURA#187). Not proposed upstream yet.

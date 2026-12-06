@@ -46,6 +46,16 @@ use crate::tokio::{
     stream::Stream,
 };
 
+/// How long ICE waits without packets from the remote before it reports `disconnected`
+/// (webrtc-rs's default).
+const ICE_DISCONNECTED_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long ICE stays `disconnected` before it reports `failed`, which closes the connection.
+/// webrtc-rs's default is 25 s; a remote that sent nothing for 15 s in all is taken as gone.
+/// The same sum limits how long ICE may stay `checking` while connecting.
+const ICE_FAILED_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often ICE sends consent checks to the remote (webrtc-rs's default).
+const ICE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
+
 /// Creates a new outbound WebRTC connection.
 #[allow(clippy::result_large_err)]
 pub(crate) async fn outbound(
@@ -213,6 +223,16 @@ fn setting_engine(
 
     // Allow detaching data channels.
     se.detach_data_channels();
+
+    // A connection whose peer connection fails is closed (see `Connection::poll`). ICE reports
+    // `disconnected` after ICE_DISCONNECTED_TIMEOUT without packets from the remote (a live
+    // remote sends consent checks every few seconds) and `failed` ICE_FAILED_TIMEOUT later, so a
+    // remote that is gone (a closed tab, a device that went off) is noticed after their sum.
+    se.set_ice_timeouts(
+        Some(ICE_DISCONNECTED_TIMEOUT),
+        Some(ICE_FAILED_TIMEOUT),
+        Some(ICE_KEEPALIVE_INTERVAL),
+    );
 
     // Set the desired network type.
     //

@@ -20,7 +20,10 @@
 
 use std::{
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
     task::{Context, Poll, Waker},
 };
 
@@ -34,11 +37,13 @@ use futures::{
     lock::Mutex as FutMutex,
     ready,
     stream::FuturesUnordered,
+    task::AtomicWaker,
 };
 use libp2p_core::muxing::{StreamMuxer, StreamMuxerEvent};
 use webrtc::{
-    data::data_channel::DataChannel as DetachedDataChannel, data_channel::RTCDataChannel,
-    peer_connection::RTCPeerConnection,
+    data::data_channel::DataChannel as DetachedDataChannel,
+    data_channel::RTCDataChannel,
+    peer_connection::{RTCPeerConnection, peer_connection_state::RTCPeerConnectionState},
 };
 
 use crate::tokio::{error::Error, stream, stream::Stream};
@@ -66,9 +71,57 @@ pub struct Connection {
     /// A list of futures, which, once completed, signal that a [`Stream`] has been dropped.
     drop_listeners: FuturesUnordered<stream::DropListener>,
     no_drop_listeners_waker: Option<Waker>,
+
+    /// The state of the peer connection, as webrtc-rs last reported it.
+    state: Arc<PeerConnectionState>,
 }
 
 impl Unpin for Connection {}
+
+/// The state of a peer connection, updated by its state change handler.
+///
+/// webrtc-rs does not end a connection whose remote is gone: ICE reports `disconnected` after
+/// a few seconds without packets and `failed` later, and the peer connection follows, but
+/// nothing reaches the [`StreamMuxer`]. A browser whose tab was closed or whose device went
+/// off would keep its connection until the idle timeout. [`Connection::poll`] reads this state
+/// and fails once the peer connection is `failed` or `closed`, which closes the connection.
+/// A `disconnected` peer connection may still recover, so it is left alone: ICE turns it into
+/// `failed` after its failed timeout (see `upgrade::setting_engine`).
+struct PeerConnectionState {
+    state: AtomicU8,
+    waker: AtomicWaker,
+}
+
+impl PeerConnectionState {
+    /// Registers the handler that keeps the state current.
+    fn watch(rtc_conn: &RTCPeerConnection) -> Arc<Self> {
+        let state = Arc::new(Self {
+            state: AtomicU8::new(rtc_conn.connection_state() as u8),
+            waker: AtomicWaker::new(),
+        });
+        rtc_conn.on_peer_connection_state_change(Box::new({
+            let state = state.clone();
+            move |new: RTCPeerConnectionState| {
+                tracing::debug!(state=%new, "Peer connection state changed");
+                state.state.store(new as u8, Ordering::SeqCst);
+                state.waker.wake();
+                Box::pin(async {})
+            }
+        }));
+        state
+    }
+
+    /// Why the connection is over, if it is; otherwise wakes `cx` on the next change.
+    fn poll_ended(&self, cx: &mut Context<'_>) -> Option<Error> {
+        self.waker.register(cx.waker());
+        match RTCPeerConnectionState::from(self.state.load(Ordering::SeqCst)) {
+            state @ (RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed) => {
+                Some(Error::Internal(format!("the peer connection is {state}")))
+            }
+            _ => None,
+        }
+    }
+}
 
 /// The data channels the remote opens, collected from the moment [`IncomingDataChannels::listen`]
 /// registered the handler until a [`Connection`] takes them over.
@@ -99,7 +152,9 @@ impl IncomingDataChannels {
 impl Connection {
     /// Creates a new connection; `incoming` holds the data channels the remote opened before.
     pub(crate) fn new(rtc_conn: RTCPeerConnection, incoming: IncomingDataChannels) -> Self {
+        let state = PeerConnectionState::watch(&rtc_conn);
         Self {
+            state,
             peer_conn: Arc::new(FutMutex::new(rtc_conn)),
             incoming_data_channels_rx: incoming.0,
             outbound_fut: None,
@@ -202,6 +257,11 @@ impl StreamMuxer for Connection {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<StreamMuxerEvent, Self::Error>> {
+        // An error here makes the swarm close the connection.
+        if let Some(error) = self.state.poll_ended(cx) {
+            tracing::debug!("Connection ended: {error}");
+            return Poll::Ready(Err(error));
+        }
         loop {
             match ready!(self.drop_listeners.poll_next_unpin(cx)) {
                 Some(Ok(())) => {}
@@ -342,7 +402,22 @@ mod tests {
 
     /// A peer connection that only uses 127.0.0.1 and can detach data channels, as ours do.
     async fn peer() -> RTCPeerConnection {
+        peer_with(SettingEngine::default()).await
+    }
+
+    /// A [`peer`] that ICE reports `disconnected` after 1 s without packets and `failed` 1 s
+    /// later, and that sends consent checks every 200 ms.
+    async fn quick_peer() -> RTCPeerConnection {
         let mut se = SettingEngine::default();
+        se.set_ice_timeouts(
+            Some(Duration::from_secs(1)),
+            Some(Duration::from_secs(1)),
+            Some(Duration::from_millis(200)),
+        );
+        peer_with(se).await
+    }
+
+    async fn peer_with(mut se: SettingEngine) -> RTCPeerConnection {
         se.detach_data_channels();
         se.set_include_loopback_candidate(true);
         se.set_network_types(vec![NetworkType::Udp4]);
@@ -427,5 +502,55 @@ mod tests {
         .await
         .expect("the stream opened before the connection was built never reached it");
         assert!(stream.is_ok());
+    }
+
+    /// Waits until ICE and DTLS are up.
+    async fn connected(pc: &RTCPeerConnection) {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while pc.connection_state() != RTCPeerConnectionState::Connected {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the peer connection did not connect");
+    }
+
+    /// A remote that is gone (a closed tab, a phone that went off) ends the connection once
+    /// ICE gives up on it, instead of leaving it open until the idle timeout.
+    #[tokio::test]
+    async fn a_connection_whose_remote_is_gone_ends() {
+        let (browser, server) = (quick_peer().await, quick_peer().await);
+        let incoming = IncomingDataChannels::listen(&server).await;
+        connect(&browser, &server).await;
+        connected(&server).await;
+        let mut connection = Connection::new(server, incoming);
+
+        browser.close().await.unwrap();
+        let ended = tokio::time::timeout(
+            Duration::from_secs(15),
+            poll_fn(|cx| Pin::new(&mut connection).poll(cx)),
+        )
+        .await
+        .expect("the connection stayed open after its remote was gone");
+        assert!(ended.is_err());
+    }
+
+    /// A remote that keeps answering keeps the connection, also with no stream open and
+    /// longer than ICE's timeouts.
+    #[tokio::test]
+    async fn a_connection_whose_remote_is_alive_stays_open() {
+        let (browser, server) = (quick_peer().await, quick_peer().await);
+        let incoming = IncomingDataChannels::listen(&server).await;
+        connect(&browser, &server).await;
+        connected(&server).await;
+        let mut connection = Connection::new(server, incoming);
+
+        let polled = tokio::time::timeout(
+            Duration::from_secs(5),
+            poll_fn(|cx| Pin::new(&mut connection).poll(cx)),
+        )
+        .await;
+        assert!(polled.is_err(), "the connection ended: {polled:?}");
+        drop(browser);
     }
 }
