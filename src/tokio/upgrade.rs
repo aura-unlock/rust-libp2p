@@ -103,7 +103,8 @@ pub(crate) async fn outbound(
     peer_connection.set_remote_description(answer).await?; // This will start the gathering of ICE candidates.
 
     let peer_id = until_failed(&state, async {
-        let data_channel = await_noise_data_channel_open(noise_channel_open_rx).await?;
+        let data_channel =
+            await_noise_data_channel_open(&peer_connection, noise_channel_open_rx).await?;
         Ok(noise::outbound(
             id_keys,
             data_channel,
@@ -177,7 +178,8 @@ pub(crate) async fn inbound(
     peer_connection.set_local_description(answer).await?; // This will start the gathering of ICE candidates.
 
     let peer_id = until_failed(&state, async {
-        let data_channel = await_noise_data_channel_open(noise_channel_open_rx).await?;
+        let data_channel =
+            await_noise_data_channel_open(&peer_connection, noise_channel_open_rx).await?;
         let client_fingerprint = get_remote_fingerprint(&peer_connection).await;
         Ok(noise::inbound(
             id_keys,
@@ -354,6 +356,7 @@ async fn create_noise_data_channel(
 
 #[allow(clippy::result_large_err)]
 async fn await_noise_data_channel_open(
+    conn: &RTCPeerConnection,
     rx: oneshot::Receiver<Arc<DataChannel>>,
 ) -> Result<Stream, Error> {
     let channel = match futures::future::select(rx, Delay::new(DATA_CHANNEL_OPEN_TIMEOUT)).await {
@@ -362,9 +365,16 @@ async fn await_noise_data_channel_open(
             return Err(Error::Internal("failed to open data channel".to_owned()));
         }
         Either::Right(((), _)) => {
+            // Which step hung: a slow remote and a stuck one look the same otherwise.
+            let sctp = conn.sctp();
             return Err(Error::Internal(format!(
-                "data channel opening took longer than {} seconds (see logs)",
-                DATA_CHANNEL_OPEN_TIMEOUT.as_secs()
+                "data channel opening took longer than {} seconds (peer connection {}, ICE {}, \
+                 DTLS {}, SCTP {})",
+                DATA_CHANNEL_OPEN_TIMEOUT.as_secs(),
+                conn.connection_state(),
+                conn.ice_connection_state(),
+                sctp.transport().state(),
+                sctp.state(),
             )));
         }
     };

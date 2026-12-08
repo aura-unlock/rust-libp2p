@@ -38,3 +38,9 @@ the Noise handshake on an open channel has no limit of its own. The state watch 
 before the handshake and is handed to the `Connection`. Test:
 `a_dial_to_a_silent_address_fails_once_ice_gives_up` in `tests/smoke.rs`. Not proposed
 upstream yet.
+
+A sixth change names the state of the peer connection, ICE, DTLS and SCTP in the error when
+the data channel does not open in time, instead of "see logs". That showed the hang behind
+aura-unlock/AURA#321 was not a slow handshake: all four were `connected` and the channel's
+open was lost, a race in webrtc-rs 0.17 (webrtc-rs/webrtc#821) that AURA patches in its fork
+of `webrtc` (aura-unlock/webrtc, branch `aura/webrtc-0.17.3`).
