@@ -87,14 +87,19 @@ impl Unpin for Connection {}
 /// and fails once the peer connection is `failed` or `closed`, which closes the connection.
 /// A `disconnected` peer connection may still recover, so it is left alone: ICE turns it into
 /// `failed` after its failed timeout (see `upgrade::setting_engine`).
-struct PeerConnectionState {
+///
+/// The upgrade starts watching before the handshake, so a remote that never answers (or goes
+/// away during the handshake) ends the dial or the inbound upgrade as soon as ICE gives up on
+/// it, not only when the handshake's own limit runs out (see `upgrade::until_failed`).
+pub(crate) struct PeerConnectionState {
     state: AtomicU8,
     waker: AtomicWaker,
 }
 
 impl PeerConnectionState {
-    /// Registers the handler that keeps the state current.
-    fn watch(rtc_conn: &RTCPeerConnection) -> Arc<Self> {
+    /// Registers the handler that keeps the state current. Call it before the remote
+    /// description is set, so no change is missed.
+    pub(crate) fn watch(rtc_conn: &RTCPeerConnection) -> Arc<Self> {
         let state = Arc::new(Self {
             state: AtomicU8::new(rtc_conn.connection_state() as u8),
             waker: AtomicWaker::new(),
@@ -112,7 +117,7 @@ impl PeerConnectionState {
     }
 
     /// Why the connection is over, if it is; otherwise wakes `cx` on the next change.
-    fn poll_ended(&self, cx: &mut Context<'_>) -> Option<Error> {
+    pub(crate) fn poll_ended(&self, cx: &mut Context<'_>) -> Option<Error> {
         self.waker.register(cx.waker());
         match RTCPeerConnectionState::from(self.state.load(Ordering::SeqCst)) {
             state @ (RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed) => {
@@ -150,9 +155,13 @@ impl IncomingDataChannels {
 }
 
 impl Connection {
-    /// Creates a new connection; `incoming` holds the data channels the remote opened before.
-    pub(crate) fn new(rtc_conn: RTCPeerConnection, incoming: IncomingDataChannels) -> Self {
-        let state = PeerConnectionState::watch(&rtc_conn);
+    /// Creates a new connection; `incoming` holds the data channels the remote opened before,
+    /// `state` the peer connection's state, watched since before the handshake.
+    pub(crate) fn new(
+        rtc_conn: RTCPeerConnection,
+        incoming: IncomingDataChannels,
+        state: Arc<PeerConnectionState>,
+    ) -> Self {
         Self {
             state,
             peer_conn: Arc::new(FutMutex::new(rtc_conn)),
@@ -489,11 +498,12 @@ mod tests {
         let (browser, server) = (peer().await, peer().await);
         // Where `upgrade::inbound` and `upgrade::outbound` register it: before the handshake.
         let incoming = IncomingDataChannels::listen(&server).await;
+        let state = PeerConnectionState::watch(&server);
         connect(&browser, &server).await;
 
         // The remote's stream is open (accepted by the server) while the handshake still runs.
         open_stream(&browser, &server).await;
-        let mut connection = Connection::new(server, incoming);
+        let mut connection = Connection::new(server, incoming, state);
 
         let stream = tokio::time::timeout(
             Duration::from_secs(5),
@@ -521,9 +531,10 @@ mod tests {
     async fn a_connection_whose_remote_is_gone_ends() {
         let (browser, server) = (quick_peer().await, quick_peer().await);
         let incoming = IncomingDataChannels::listen(&server).await;
+        let state = PeerConnectionState::watch(&server);
         connect(&browser, &server).await;
         connected(&server).await;
-        let mut connection = Connection::new(server, incoming);
+        let mut connection = Connection::new(server, incoming, state);
 
         browser.close().await.unwrap();
         let ended = tokio::time::timeout(
@@ -541,9 +552,10 @@ mod tests {
     async fn a_connection_whose_remote_is_alive_stays_open() {
         let (browser, server) = (quick_peer().await, quick_peer().await);
         let incoming = IncomingDataChannels::listen(&server).await;
+        let state = PeerConnectionState::watch(&server);
         connect(&browser, &server).await;
         connected(&server).await;
-        let mut connection = Connection::new(server, incoming);
+        let mut connection = Connection::new(server, incoming, state);
 
         let polled = tokio::time::timeout(
             Duration::from_secs(5),

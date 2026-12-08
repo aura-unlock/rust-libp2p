@@ -27,3 +27,14 @@ in `setting_engine`, `src/tokio/upgrade.rs`). Its default opened a socket on
 each browser connection showed up as an IGMP membership report on the LAN, and the process
 read every mDNS packet there. webrtc-direct never uses `.local` candidates
 (aura-unlock/AURA#140). Not proposed upstream yet.
+
+A fifth change gives the data channel for the Noise handshake 30 s instead of 10 s to open
+(`DATA_CHANNEL_OPEN_TIMEOUT` in `src/tokio/upgrade.rs`): on busy CI runners a live remote
+took longer than 10 s and the dial failed (aura-unlock/AURA#321). A dead remote is not held
+for those 30 s: the handshake now also ends when the peer connection turns `failed` or
+`closed` (`until_failed`), which ICE reports for a remote that does not answer after its
+disconnected plus failed timeout (15 s). Before, only the 10 s limit ended that wait, and
+the Noise handshake on an open channel has no limit of its own. The state watch now starts
+before the handshake and is handed to the `Connection`. Test:
+`a_dial_to_a_silent_address_fails_once_ice_gives_up` in `tests/smoke.rs`. Not proposed
+upstream yet.

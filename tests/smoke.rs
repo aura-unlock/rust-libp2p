@@ -23,7 +23,7 @@ use std::{
     num::NonZeroU8,
     pin::Pin,
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use futures::{
@@ -36,6 +36,7 @@ use futures::{
 };
 use libp2p_core::{
     Endpoint, Multiaddr, Transport,
+    multiaddr::Protocol,
     muxing::{StreamMuxerBox, StreamMuxerExt},
     transport::{Boxed, DialOpts, ListenerId, PortUse, TransportEvent},
 };
@@ -59,6 +60,67 @@ async fn smoke() {
 
     assert_eq!(a_connected, b_peer_id);
     assert_eq!(b_connected, a_peer_id);
+}
+
+/// A dial to an address where nothing answers fails once ICE gives up on the remote (it is
+/// `checking` for its disconnected plus failed timeout, 15 s), not only when the 30 s limit
+/// for opening the data channel runs out (aura-unlock/AURA#321).
+#[tokio::test]
+async fn a_dial_to_a_silent_address_fails_once_ice_gives_up() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::from_default_env())
+        .try_init();
+
+    let (_, mut dialer) = create_transport();
+    start_listening(&mut dialer, "/ip4/127.0.0.1/udp/0/webrtc-direct").await;
+    // A valid address (with a certhash) whose port is a UDP socket that never answers.
+    let (_, mut other) = create_transport();
+    let template = start_listening(&mut other, "/ip4/127.0.0.1/udp/0/webrtc-direct").await;
+    drop(other);
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let addr: Multiaddr = template
+        .iter()
+        .map(|p| match p {
+            Protocol::Udp(_) => Protocol::Udp(port),
+            p => p,
+        })
+        .collect();
+
+    let started = Instant::now();
+    let mut dial = dialer
+        .dial(
+            addr,
+            DialOpts {
+                role: Endpoint::Dialer,
+                port_use: PortUse::Reuse,
+            },
+        )
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            tokio::select! {
+                result = &mut dial => break result,
+                _ = dialer.next() => {}
+            }
+        }
+    })
+    .await
+    .expect("the dial to a silent address did not end");
+    let elapsed = started.elapsed();
+
+    let Err(error) = result else {
+        panic!("the dial to a silent address succeeded");
+    };
+    assert!(
+        error.to_string().contains("the peer connection is failed"),
+        "the dial did not end through ICE: {error}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(25),
+        "the dial took {elapsed:?} to fail: {error}"
+    );
+    drop(silent);
 }
 
 // Note: This test should likely be ported to the muxer compliance test suite.

@@ -19,11 +19,14 @@
 // DEALINGS IN THE SOFTWARE.
 
 use std::{
+    future::{Future, poll_fn},
     net::SocketAddr,
+    pin::pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
 
@@ -45,7 +48,11 @@ use webrtc::{
 };
 
 use crate::tokio::{
-    Connection, connection::IncomingDataChannels, error::Error, sdp, sdp::random_ufrag,
+    Connection,
+    connection::{IncomingDataChannels, PeerConnectionState},
+    error::Error,
+    sdp,
+    sdp::random_ufrag,
     stream::Stream,
 };
 
@@ -58,6 +65,15 @@ const ICE_DISCONNECTED_TIMEOUT: Duration = Duration::from_secs(5);
 const ICE_FAILED_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often ICE sends consent checks to the remote (webrtc-rs's default).
 const ICE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
+/// How long the data channel for the Noise handshake may take to open once the descriptions
+/// are set: ICE, DTLS and SCTP must all be up by then. On a busy host (CI runners with parallel
+/// jobs) a live remote took longer than the former 10 s (aura-unlock/AURA#321).
+///
+/// This limit only ends a remote that answers but is slow or stuck after ICE (DTLS, SCTP). A
+/// dead remote is ended by ICE: it reports `failed` once it has been `checking` for
+/// ICE_DISCONNECTED_TIMEOUT + ICE_FAILED_TIMEOUT (15 s) without an answer, and the handshake
+/// stops at that moment (`until_failed`), well before this limit.
+const DATA_CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Creates a new outbound WebRTC connection.
 #[allow(clippy::result_large_err)]
@@ -74,6 +90,8 @@ pub(crate) async fn outbound(
     let (peer_connection, ufrag) = new_outbound_connection(addr, config, udp_mux).await?;
     // Before the remote can open anything: see `IncomingDataChannels`.
     let incoming = IncomingDataChannels::listen(&peer_connection).await;
+    // Before ICE starts, so a failure during the handshake is seen: see `until_failed`.
+    let state = PeerConnectionState::watch(&peer_connection);
     let noise_channel_open_rx = create_noise_data_channel(&peer_connection).await?;
 
     let offer = peer_connection.create_offer(None).await?;
@@ -84,16 +102,19 @@ pub(crate) async fn outbound(
     tracing::debug!(?answer, "calculated SDP answer for outbound connection");
     peer_connection.set_remote_description(answer).await?; // This will start the gathering of ICE candidates.
 
-    let data_channel = await_noise_data_channel_open(noise_channel_open_rx).await?;
-    let peer_id = noise::outbound(
-        id_keys,
-        data_channel,
-        server_fingerprint,
-        client_fingerprint,
-    )
+    let peer_id = until_failed(&state, async {
+        let data_channel = await_noise_data_channel_open(noise_channel_open_rx).await?;
+        Ok(noise::outbound(
+            id_keys,
+            data_channel,
+            server_fingerprint,
+            client_fingerprint,
+        )
+        .await?)
+    })
     .await?;
 
-    Ok((peer_id, Connection::new(peer_connection, incoming)))
+    Ok((peer_id, Connection::new(peer_connection, incoming, state)))
 }
 
 /// Creates a new inbound WebRTC connection.
@@ -143,6 +164,8 @@ pub(crate) async fn inbound(
     // Before the remote can open anything: a browser opens its first stream as soon as its side
     // of the Noise handshake is done, possibly before ours is (see `IncomingDataChannels`).
     let incoming = IncomingDataChannels::listen(&peer_connection).await;
+    // Before ICE starts, so a failure during the handshake is seen: see `until_failed`.
+    let state = PeerConnectionState::watch(&peer_connection);
     let noise_channel_open_rx = create_noise_data_channel(&peer_connection).await?;
 
     let offer = sdp::offer(addr, &offer_ufrag, &offer_pwd);
@@ -153,17 +176,45 @@ pub(crate) async fn inbound(
     tracing::debug!(?answer, "created SDP answer for inbound connection");
     peer_connection.set_local_description(answer).await?; // This will start the gathering of ICE candidates.
 
-    let data_channel = await_noise_data_channel_open(noise_channel_open_rx).await?;
-    let client_fingerprint = get_remote_fingerprint(&peer_connection).await;
-    let peer_id = noise::inbound(
-        id_keys,
-        data_channel,
-        client_fingerprint,
-        server_fingerprint,
-    )
+    let peer_id = until_failed(&state, async {
+        let data_channel = await_noise_data_channel_open(noise_channel_open_rx).await?;
+        let client_fingerprint = get_remote_fingerprint(&peer_connection).await;
+        Ok(noise::inbound(
+            id_keys,
+            data_channel,
+            client_fingerprint,
+            server_fingerprint,
+        )
+        .await?)
+    })
     .await?;
 
-    Ok((peer_id, Connection::new(peer_connection, incoming)))
+    Ok((peer_id, Connection::new(peer_connection, incoming, state)))
+}
+
+/// Runs the handshake `fut` until it is done or the peer connection is `failed` or `closed`,
+/// whichever comes first.
+///
+/// Nothing else ends the handshake when the remote is gone: the data channel's open handler
+/// keeps its sender, so waiting for the channel would last until DATA_CHANNEL_OPEN_TIMEOUT, and
+/// the Noise handshake on an open channel has no limit of its own. ICE reports a remote that
+/// does not answer as `failed` (see `setting_engine`), and the peer connection follows.
+#[allow(clippy::result_large_err)]
+async fn until_failed<T>(
+    state: &PeerConnectionState,
+    fut: impl Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+    let failed = poll_fn(|cx| match state.poll_ended(cx) {
+        Some(error) => Poll::Ready(error),
+        None => Poll::Pending,
+    });
+    match futures::future::select(pin!(fut), pin!(failed)).await {
+        Either::Left((result, _)) => result,
+        Either::Right((error, _)) => {
+            tracing::debug!(%error, "peer connection ended during the handshake");
+            Err(error)
+        }
+    }
 }
 
 #[allow(clippy::result_large_err)]
@@ -305,15 +356,16 @@ async fn create_noise_data_channel(
 async fn await_noise_data_channel_open(
     rx: oneshot::Receiver<Arc<DataChannel>>,
 ) -> Result<Stream, Error> {
-    let channel = match futures::future::select(rx, Delay::new(Duration::from_secs(10))).await {
+    let channel = match futures::future::select(rx, Delay::new(DATA_CHANNEL_OPEN_TIMEOUT)).await {
         Either::Left((Ok(channel), _)) => channel,
         Either::Left((Err(_), _)) => {
             return Err(Error::Internal("failed to open data channel".to_owned()));
         }
         Either::Right(((), _)) => {
-            return Err(Error::Internal(
-                "data channel opening took longer than 10 seconds (see logs)".into(),
-            ));
+            return Err(Error::Internal(format!(
+                "data channel opening took longer than {} seconds (see logs)",
+                DATA_CHANNEL_OPEN_TIMEOUT.as_secs()
+            )));
         }
     };
 
