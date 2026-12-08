@@ -37,7 +37,10 @@ use webrtc::{
     data::data_channel::DataChannel,
     data_channel::data_channel_init::RTCDataChannelInit,
     dtls_transport::dtls_role::DTLSRole,
-    ice::{network_type::NetworkType, udp_mux::UDPMux, udp_network::UDPNetwork},
+    ice::{
+        mdns::MulticastDnsMode, network_type::NetworkType, udp_mux::UDPMux,
+        udp_network::UDPNetwork,
+    },
     peer_connection::{RTCPeerConnection, configuration::RTCConfiguration},
 };
 
@@ -223,6 +226,13 @@ fn setting_engine(
 
     // Allow detaching data channels.
     se.detach_data_channels();
+
+    // No multicast DNS. webrtc-rs's default (`QueryOnly`) opens a socket on 224.0.0.251:5353
+    // for every connection and joins that group on every IPv4 interface, so each connection
+    // announced an IGMP membership on the LAN and read every mDNS packet there. webrtc-direct
+    // never needs it: the remote's candidate comes from the address (outbound) or from its
+    // STUN requests (inbound), never from a `.local` name.
+    se.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
 
     // A connection whose peer connection fails is closed (see `Connection::poll`). ICE reports
     // `disconnected` after ICE_DISCONNECTED_TIMEOUT without packets from the remote (a live

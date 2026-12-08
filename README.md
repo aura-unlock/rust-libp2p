@@ -20,3 +20,10 @@ A third change closes a connection whose peer connection is `failed` or `closed`
 tab, a phone that went off) only through the peer connection's state, which nothing read, so
 the connection stayed open until the idle timeout. Now it ends about 15 s after the last
 packet from the remote (aura-unlock/AURA#187). Not proposed upstream yet.
+
+A fourth change turns off webrtc-rs's multicast DNS (`set_ice_multicast_dns_mode(Disabled)`
+in `setting_engine`, `src/tokio/upgrade.rs`). Its default opened a socket on
+`224.0.0.251:5353` for every connection and joined that group on every IPv4 interface, so
+each browser connection showed up as an IGMP membership report on the LAN, and the process
+read every mDNS packet there. webrtc-direct never uses `.local` candidates
+(aura-unlock/AURA#140). Not proposed upstream yet.
